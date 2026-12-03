@@ -331,105 +331,114 @@ export function TasksView({
           )}
         </div>
       ) : (
-        <div className="check-list">
-          {filteredTasks.map((task) => {
-            const overdue = isOverdue(task.dueDate, task.completed, todayKey);
-            const today = isDueToday(task.dueDate, todayKey);
-            const hasSubtasks = task.subtasks.length > 0;
-            const doneSubtasks = task.subtasks.filter((s) => s.completed).length;
-            const isExpanded = expandedIds.has(task.id);
+        <div className="card card-flush">
+          <div className="hairline-list">
+            {filteredTasks.map((task) => {
+              const overdue = isOverdue(task.dueDate, task.completed, todayKey);
+              const today = isDueToday(task.dueDate, todayKey);
+              const hasSubtasks = task.subtasks.length > 0;
+              const doneSubtasks = task.subtasks.filter((s) => s.completed).length;
+              const isExpanded = expandedIds.has(task.id);
 
-            return (
-              <article
-                key={task.id}
-                className={`task-row${task.completed ? ' completed' : ''}`}
-              >
-                <button
-                  type="button"
-                  className={`task-checkbox${task.completed ? ' checked' : ''}`}
-                  onClick={() => onToggleTask(task.id)}
-                  aria-label={`Mark "${task.title}" as ${task.completed ? 'incomplete' : 'complete'}`}
-                  aria-pressed={task.completed}
+              return (
+                <article
+                  key={task.id}
+                  className={`task-row task-row-flat${task.completed ? ' completed' : ''}`}
                 >
-                  <Check size={13} strokeWidth={3} />
-                </button>
+                  <button
+                    type="button"
+                    className={`task-checkbox priority-ring-${task.priority}${task.completed ? ' checked' : ''}`}
+                    onClick={() => onToggleTask(task.id)}
+                    aria-label={`Mark "${task.title}" as ${task.completed ? 'incomplete' : 'complete'}`}
+                    aria-pressed={task.completed}
+                    title={`Priority: ${task.priority}`}
+                  >
+                    <Check size={13} strokeWidth={3} />
+                  </button>
 
-                <div className="task-body">
-                  <div className="task-title-line">
-                    <span className="task-title">{task.title}</span>
-                  </div>
-                  {task.notes && <p className="task-notes">{task.notes}</p>}
-
-                  <div className="task-meta">
-                    <span className={`tag priority-${task.priority}`}>
-                      {task.priority.charAt(0).toUpperCase() + task.priority.slice(1)}
-                    </span>
-                    <span className="tag">{task.category}</span>
-                    {task.dueDate && (
-                      <span
-                        className={`tag tag-mono${
-                          overdue ? ' due-overdue' : today && !task.completed ? ' due-today' : ''
-                        }`}
-                      >
-                        {formatRelativeDue(task.dueDate, todayKey)}
-                      </span>
-                    )}
-                    {hasSubtasks && (
+                  <div className="task-body">
+                    <div className="task-title-line">
                       <button
                         type="button"
-                        className="tag tag-mono"
-                        style={{ border: 'none', cursor: 'pointer' }}
-                        onClick={() => toggleExpand(task.id)}
-                        aria-expanded={isExpanded}
+                        className="dash-task-title-btn"
+                        onClick={() => onEditTask(task)}
+                        title="Click to edit task"
                       >
-                        {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        {doneSubtasks}/{task.subtasks.length} steps
+                        <span className="task-title">{task.title}</span>
                       </button>
+                    </div>
+                    {task.notes && <p className="task-notes">{task.notes}</p>}
+
+                    <div className="task-meta">
+                      <span className={`tag priority-${task.priority}`}>
+                        {task.priority.charAt(0).toUpperCase() + task.priority.slice(1)}
+                      </span>
+                      <span className="tag">{task.category}</span>
+                      {task.dueDate && (
+                        <span
+                          className={`tag tag-mono${
+                            overdue ? ' due-overdue' : today && !task.completed ? ' due-today' : ''
+                          }`}
+                        >
+                          {formatRelativeDue(task.dueDate, todayKey)}
+                        </span>
+                      )}
+                      {hasSubtasks && (
+                        <button
+                          type="button"
+                          className="subtask-toggle-pill"
+                          onClick={() => toggleExpand(task.id)}
+                          aria-expanded={isExpanded}
+                        >
+                          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          {doneSubtasks}/{task.subtasks.length} steps
+                        </button>
+                      )}
+                    </div>
+
+                    {hasSubtasks && isExpanded && (
+                      <div className="subtask-list">
+                        {task.subtasks.map((sub) => (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            className={`subtask-item${sub.completed ? ' done' : ''}`}
+                            onClick={() => onToggleSubtask(task.id, sub.id)}
+                          >
+                            <span className="subtask-box" aria-hidden="true">
+                              <Check size={10} strokeWidth={3} />
+                            </span>
+                            <span>{sub.title}</span>
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
 
-                  {hasSubtasks && isExpanded && (
-                    <div className="subtask-list">
-                      {task.subtasks.map((sub) => (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          className={`subtask-item${sub.completed ? ' done' : ''}`}
-                          onClick={() => onToggleSubtask(task.id, sub.id)}
-                        >
-                          <span className="subtask-box" aria-hidden="true">
-                            <Check size={10} strokeWidth={3} />
-                          </span>
-                          <span>{sub.title}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="task-actions">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    onClick={() => onEditTask(task)}
-                    aria-label={`Edit "${task.title}"`}
-                    title="Edit task"
-                  >
-                    <Edit3 size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    onClick={() => onDeleteTask(task.id)}
-                    aria-label={`Delete "${task.title}"`}
-                    title="Delete task"
-                  >
-                    <Trash2 size={15} />
-                  </button>
-                </div>
-              </article>
-            );
-          })}
+                  <div className="task-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      onClick={() => onEditTask(task)}
+                      aria-label={`Edit "${task.title}"`}
+                      title="Edit task"
+                    >
+                      <Edit3 size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      onClick={() => onDeleteTask(task.id)}
+                      aria-label={`Delete "${task.title}"`}
+                      title="Delete task"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

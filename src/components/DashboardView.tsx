@@ -1,5 +1,17 @@
-import { ArrowRight, Check, Flame, Plus } from 'lucide-react';
-import type { Habit, Task, ThemeMode, ViewTab } from '../types';
+import { useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  CalendarClock,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Edit3,
+  Flag,
+  Flame,
+  Plus,
+  Trash2,
+} from 'lucide-react';
+import type { Habit, Priority, Task, ThemeMode, ViewTab } from '../types';
 import { getHabitColorMeta } from '../utils/colors';
 import {
   calculateCurrentStreak,
@@ -7,6 +19,7 @@ import {
   formatFullToday,
   formatRelativeDue,
   getGreeting,
+  getLastNDays,
   getTodayKey,
   isDueToday,
   isOverdue,
@@ -17,19 +30,41 @@ import { Heatmap } from './Heatmap';
 interface DashboardViewProps {
   tasks: Task[];
   habits: Habit[];
+  categories: string[];
   theme: ThemeMode;
+  onQuickAddTask: (payload: {
+    title: string;
+    priority: Priority;
+    dueDate: string | null;
+    category: string;
+  }) => void;
   onToggleTask: (taskId: string) => void;
+  onToggleSubtask: (taskId: string, subtaskId: string) => void;
+  onEditTask: (task: Task) => void;
+  onDeleteTask: (taskId: string) => void;
+  onRescheduleTask: (taskId: string, nextDueDate: string) => void;
   onToggleHabitDate: (habitId: string, dateKey: string) => void;
   onNavigate: (tab: ViewTab) => void;
   onOpenNewTask: () => void;
   onOpenNewHabit: () => void;
 }
 
+type DashTaskTab = 'focus' | 'today' | 'upcoming' | 'done';
+
+const PRIORITY_CYCLE: Priority[] = ['medium', 'high', 'low'];
+const PRIORITY_RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
+
 export function DashboardView({
   tasks,
   habits,
+  categories,
   theme,
+  onQuickAddTask,
   onToggleTask,
+  onToggleSubtask,
+  onEditTask,
+  onDeleteTask,
+  onRescheduleTask,
   onToggleHabitDate,
   onNavigate,
   onOpenNewTask,
@@ -37,7 +72,14 @@ export function DashboardView({
 }: DashboardViewProps) {
   const todayKey = getTodayKey();
 
-  // Habit stats
+  const [taskTab, setTaskTab] = useState<DashTaskTab>('focus');
+  const [quickTitle, setQuickTitle] = useState('');
+  const [quickPriority, setQuickPriority] = useState<Priority>('medium');
+  const [quickCategory, setQuickCategory] = useState<string>(categories[0] ?? 'Work');
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Set<string>>(() => new Set());
+  const [showAllUpcoming, setShowAllUpcoming] = useState(false);
+
+  // Habit metrics
   const totalHabits = habits.length;
   const habitsDoneToday = habits.filter((h) => h.completedDates.includes(todayKey)).length;
   const todayHabitPct = totalHabits > 0 ? Math.round((habitsDoneToday / totalHabits) * 100) : 0;
@@ -53,51 +95,254 @@ export function DashboardView({
   const weeklyConsistencyPct =
     sevenDayTarget > 0 ? Math.min(100, Math.round((sevenDayCheckIns / sevenDayTarget) * 100)) : 0;
 
-  // Task stats
-  const activeTasks = tasks.filter((t) => !t.completed);
-  const overdueTasks = activeTasks.filter((t) => isOverdue(t.dueDate, t.completed, todayKey));
-  const dueTodayTasks = activeTasks.filter((t) => isDueToday(t.dueDate, todayKey));
-  const completedTasks = tasks.filter((t) => t.completed);
+  // Mini 7-day habit spark bars for summary strip
+  const last7Keys = useMemo(() => getLastNDays(7, todayKey), [todayKey]);
+  const miniSparkBars = useMemo(() => {
+    const maxCount = Math.max(1, habits.length);
+    return last7Keys.map((key) => {
+      const count = habits.filter((h) => h.completedDates.includes(key)).length;
+      return { key, pct: Math.round((count / maxCount) * 100) };
+    });
+  }, [habits, last7Keys]);
 
-  // Focus tasks: prioritize overdue -> due today -> high priority -> earliest due date
-  const priorityOrder = { high: 0, medium: 1, low: 2 };
-  const focusTasks = [...activeTasks]
-    .sort((a, b) => {
-      const aOver = isOverdue(a.dueDate, a.completed, todayKey) ? 0 : 1;
-      const bOver = isOverdue(b.dueDate, b.completed, todayKey) ? 0 : 1;
-      if (aOver !== bOver) return aOver - bOver;
-
-      const aToday = isDueToday(a.dueDate, todayKey) ? 0 : 1;
-      const bToday = isDueToday(b.dueDate, todayKey) ? 0 : 1;
-      if (aToday !== bToday) return aToday - bToday;
-
-      if (priorityOrder[a.priority] !== priorityOrder[b.priority]) {
-        return priorityOrder[a.priority] - priorityOrder[b.priority];
+  // Task partitions
+  const {
+    activeTasks,
+    overdueTasks,
+    todayOpenTasks,
+    todayDoneTasks,
+    upcomingTasks,
+    completedTasks,
+    todayTaskPct,
+  } = useMemo(() => {
+    const sortByPriorityThenDue = (a: Task, b: Task) => {
+      if (PRIORITY_RANK[a.priority] !== PRIORITY_RANK[b.priority]) {
+        return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
       }
       if (a.dueDate && b.dueDate) return a.dueDate.localeCompare(b.dueDate);
       if (a.dueDate) return -1;
       if (b.dueDate) return 1;
-      return 0;
-    })
-    .slice(0, 5);
+      return b.createdAt.localeCompare(a.createdAt);
+    };
+
+    const active = tasks.filter((t) => !t.completed);
+    const done = tasks
+      .filter((t) => t.completed)
+      .sort((a, b) => (b.completedAt ?? b.createdAt).localeCompare(a.completedAt ?? a.createdAt));
+
+    const overdue = active
+      .filter((t) => isOverdue(t.dueDate, t.completed, todayKey))
+      .sort((a, b) => (a.dueDate ?? '').localeCompare(b.dueDate ?? ''));
+
+    const todayOpen = active
+      .filter((t) => isDueToday(t.dueDate, todayKey))
+      .sort(sortByPriorityThenDue);
+
+    const todayDone = done.filter(
+      (t) => t.completedAt === todayKey || isDueToday(t.dueDate, todayKey),
+    );
+
+    const upcoming = active
+      .filter((t) => !isOverdue(t.dueDate, t.completed, todayKey) && !isDueToday(t.dueDate, todayKey))
+      .sort((a, b) => {
+        if (a.dueDate && b.dueDate && a.dueDate !== b.dueDate) {
+          return a.dueDate.localeCompare(b.dueDate);
+        }
+        if (a.dueDate && !b.dueDate) return -1;
+        if (!a.dueDate && b.dueDate) return 1;
+        return sortByPriorityThenDue(a, b);
+      });
+
+    const todayScopeTotal = overdue.length + todayOpen.length + todayDone.length;
+    const pct = todayScopeTotal > 0 ? Math.round((todayDone.length / todayScopeTotal) * 100) : 0;
+
+    return {
+      activeTasks: active,
+      overdueTasks: overdue,
+      todayOpenTasks: todayOpen,
+      todayDoneTasks: todayDone,
+      upcomingTasks: upcoming,
+      completedTasks: done,
+      todayTaskPct: pct,
+    };
+  }, [tasks, todayKey]);
 
   // Category completion breakdown
-  const categoryStats = Array.from(
-    tasks.reduce((map, t) => {
-      const entry = map.get(t.category) ?? { category: t.category, total: 0, done: 0 };
-      entry.total += 1;
-      if (t.completed) entry.done += 1;
-      map.set(t.category, entry);
-      return map;
-    }, new Map<string, { category: string; total: number; done: number }>()),
-  )
-    .map(([, val]) => val)
-    .sort((a, b) => b.total - a.total);
+  const categoryStats = useMemo(
+    () =>
+      Array.from(
+        tasks.reduce((map, t) => {
+          const entry = map.get(t.category) ?? { category: t.category, total: 0, done: 0 };
+          entry.total += 1;
+          if (t.completed) entry.done += 1;
+          map.set(t.category, entry);
+          return map;
+        }, new Map<string, { category: string; total: number; done: number }>()),
+      )
+        .map(([, val]) => val)
+        .sort((a, b) => b.total - a.total),
+    [tasks],
+  );
 
   // SVG Ring math
-  const radius = 19;
+  const radius = 17;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference - (todayHabitPct / 100) * circumference;
+
+  const toggleExpandSubtasks = (taskId: string) => {
+    setExpandedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  };
+
+  const handleQuickSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickTitle.trim();
+    if (!trimmed) return;
+    onQuickAddTask({
+      title: trimmed,
+      priority: quickPriority,
+      dueDate: taskTab === 'upcoming' ? null : todayKey,
+      category: categories.includes(quickCategory) ? quickCategory : categories[0] ?? 'Personal',
+    });
+    setQuickTitle('');
+    if (taskTab === 'done') setTaskTab('today');
+  };
+
+  const cycleQuickPriority = () => {
+    const idx = PRIORITY_CYCLE.indexOf(quickPriority);
+    setQuickPriority(PRIORITY_CYCLE[(idx + 1) % PRIORITY_CYCLE.length]);
+  };
+
+  const renderTaskRow = (task: Task) => {
+    const overdue = isOverdue(task.dueDate, task.completed, todayKey);
+    const today = isDueToday(task.dueDate, todayKey);
+    const hasSubtasks = task.subtasks.length > 0;
+    const doneSubs = task.subtasks.filter((s) => s.completed).length;
+    const isExpanded = expandedTaskIds.has(task.id);
+
+    return (
+      <div
+        key={task.id}
+        className={`dash-task-row${task.completed ? ' is-completed' : ''}`}
+      >
+        <button
+          type="button"
+          className={`task-checkbox priority-ring-${task.priority}${task.completed ? ' checked' : ''}`}
+          onClick={() => onToggleTask(task.id)}
+          aria-label={`Mark "${task.title}" as ${task.completed ? 'incomplete' : 'complete'}`}
+          aria-pressed={task.completed}
+          title={`Priority: ${task.priority}`}
+        >
+          <Check size={12} strokeWidth={3} />
+        </button>
+
+        <div className="dash-task-main">
+          <div className="dash-task-top">
+            <button
+              type="button"
+              className="dash-task-title-btn"
+              onClick={() => onEditTask(task)}
+              title="Click to edit task"
+            >
+              <span className="dash-task-title">{task.title}</span>
+            </button>
+
+            <div className="dash-task-right">
+              {hasSubtasks && (
+                <button
+                  type="button"
+                  className="subtask-toggle-pill"
+                  onClick={() => toggleExpandSubtasks(task.id)}
+                  aria-expanded={isExpanded}
+                  title="Toggle subtasks"
+                >
+                  {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  <span>
+                    {doneSubs}/{task.subtasks.length}
+                  </span>
+                </button>
+              )}
+
+              <span className="dash-task-category">{task.category}</span>
+
+              {task.dueDate && (
+                <span
+                  className={`dash-task-due${
+                    overdue ? ' is-overdue' : today && !task.completed ? ' is-today' : ''
+                  }`}
+                >
+                  {formatRelativeDue(task.dueDate, todayKey)}
+                </span>
+              )}
+
+              <div className="dash-task-actions">
+                {overdue && (
+                  <button
+                    type="button"
+                    className="btn-inline-action"
+                    onClick={() => onRescheduleTask(task.id, todayKey)}
+                    title="Move due date to today"
+                    aria-label={`Reschedule "${task.title}" to today`}
+                  >
+                    <CalendarClock size={13} />
+                    <span>Today</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon-xs"
+                  onClick={() => onEditTask(task)}
+                  aria-label={`Edit "${task.title}"`}
+                  title="Edit"
+                >
+                  <Edit3 size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon-xs"
+                  onClick={() => onDeleteTask(task.id)}
+                  aria-label={`Delete "${task.title}"`}
+                  title="Delete"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {task.notes && !task.completed && (
+            <p className="dash-task-notes">{task.notes}</p>
+          )}
+
+          {hasSubtasks && isExpanded && (
+            <div className="subtask-list">
+              {task.subtasks.map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  className={`subtask-item${sub.completed ? ' done' : ''}`}
+                  onClick={() => onToggleSubtask(task.id, sub.id)}
+                >
+                  <span className="subtask-box" aria-hidden="true">
+                    <Check size={10} strokeWidth={3} />
+                  </span>
+                  <span>{sub.title}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const visibleUpcoming = showAllUpcoming ? upcomingTasks : upcomingTasks.slice(0, 4);
+  const hasAnyFocusTask =
+    overdueTasks.length > 0 || todayOpenTasks.length > 0 || upcomingTasks.length > 0;
 
   return (
     <div>
@@ -106,8 +351,8 @@ export function DashboardView({
           <div className="page-eyebrow">{formatFullToday()}</div>
           <h1 className="page-title">{getGreeting()}</h1>
           <p className="page-subtitle">
-            {habitsDoneToday} of {totalHabits} habits checked in today · {dueTodayTasks.length}{' '}
-            {dueTodayTasks.length === 1 ? 'task' : 'tasks'} due today
+            {habitsDoneToday} of {totalHabits} habits checked in · {todayDoneTasks.length} tasks
+            completed today
             {overdueTasks.length > 0 ? ` · ${overdueTasks.length} overdue` : ''}
           </p>
         </div>
@@ -128,43 +373,44 @@ export function DashboardView({
         </div>
       </header>
 
-      {/* KPI Metrics Row */}
-      <section className="kpi-grid" aria-label="Key progress metrics">
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">Today&apos;s Habits</div>
-            <div className="kpi-value">
-              {habitsDoneToday}/{totalHabits}
+      {/* Unified Editorial Summary Strip */}
+      <section className="summary-strip" aria-label="Daily progress summary">
+        <div className="summary-cell">
+          <div className="summary-cell-body">
+            <div className="summary-label">Today&apos;s Habits</div>
+            <div className="summary-value">
+              {habitsDoneToday}
+              <span className="summary-denom">/{totalHabits}</span>
             </div>
-            <div className="kpi-meta">
+            <div className="summary-meta">
               {totalHabits === 0
-                ? 'Add a daily habit'
+                ? 'No habits yet'
                 : habitsDoneToday === totalHabits
-                  ? 'All done for today'
+                  ? 'All checked in'
                   : `${totalHabits - habitsDoneToday} remaining`}
             </div>
           </div>
           <div className="ring-wrap" aria-hidden="true">
-            <svg width="48" height="48" viewBox="0 0 48 48">
+            <svg width="44" height="44" viewBox="0 0 44 44">
               <circle
-                cx="24"
-                cy="24"
+                cx="22"
+                cy="22"
                 r={radius}
                 fill="none"
                 stroke="var(--bg-surface-subtle)"
-                strokeWidth="4.5"
+                strokeWidth="4"
               />
               <circle
-                cx="24"
-                cy="24"
+                cx="22"
+                cy="22"
                 r={radius}
                 fill="none"
                 stroke="var(--accent)"
-                strokeWidth="4.5"
+                strokeWidth="4"
                 strokeLinecap="round"
                 strokeDasharray={circumference}
                 strokeDashoffset={dashOffset}
-                transform="rotate(-90 24 24)"
+                transform="rotate(-90 22 22)"
                 style={{ transition: 'stroke-dashoffset 320ms var(--ease-out)' }}
               />
             </svg>
@@ -172,194 +418,409 @@ export function DashboardView({
           </div>
         </div>
 
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">Open Tasks</div>
-            <div className="kpi-value">{activeTasks.length}</div>
-            <div className="kpi-meta">
-              {overdueTasks.length > 0
-                ? `${overdueTasks.length} overdue · ${completedTasks.length} done`
-                : `${completedTasks.length} completed total`}
-            </div>
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">Longest Active Streak</div>
-            <div className="kpi-value">
-              {longestActiveStreak}
-              <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-tertiary)' }}>
-                {' '}
-                days
+        <div className="summary-cell">
+          <div className="summary-cell-body">
+            <div className="summary-label">Tasks Today</div>
+            <div className="summary-value">
+              {todayDoneTasks.length}
+              <span className="summary-denom">
+                /{overdueTasks.length + todayOpenTasks.length + todayDoneTasks.length}
               </span>
             </div>
-            <div className="kpi-meta">
-              {longestActiveStreak > 0 ? 'Keep momentum going' : 'Check in to start a streak'}
+            <div className="summary-meta">
+              {overdueTasks.length > 0
+                ? `${overdueTasks.length} overdue · ${activeTasks.length} open total`
+                : `${activeTasks.length} open total`}
+            </div>
+          </div>
+          <div className="summary-bar-col" aria-hidden="true">
+            <span className="summary-pct">{todayTaskPct}%</span>
+            <div className="summary-bar-track">
+              <div className="summary-bar-fill" style={{ width: `${todayTaskPct}%` }} />
             </div>
           </div>
         </div>
 
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">7-Day Consistency</div>
-            <div className="kpi-value">{weeklyConsistencyPct}%</div>
-            <div className="kpi-meta">
+        <div className="summary-cell">
+          <div className="summary-cell-body">
+            <div className="summary-label">Longest Active Streak</div>
+            <div className="summary-value">
+              {longestActiveStreak}
+              <span className="summary-denom"> days</span>
+            </div>
+            <div className="summary-meta">
+              {longestActiveStreak > 0 ? 'Active daily momentum' : 'Check in to start'}
+            </div>
+          </div>
+          <div className="summary-flame-badge" aria-hidden="true">
+            <Flame size={18} />
+          </div>
+        </div>
+
+        <div className="summary-cell">
+          <div className="summary-cell-body">
+            <div className="summary-label">7-Day Consistency</div>
+            <div className="summary-value">{weeklyConsistencyPct}%</div>
+            <div className="summary-meta">
               {sevenDayCheckIns} of {sevenDayTarget} weekly goals
             </div>
           </div>
+          <div className="mini-spark" aria-hidden="true">
+            {miniSparkBars.map((bar) => (
+              <span
+                key={bar.key}
+                className="mini-spark-bar"
+                style={{
+                  height: `${Math.max(18, bar.pct)}%`,
+                  opacity: bar.pct > 0 ? 0.35 + (bar.pct / 100) * 0.65 : 0.16,
+                }}
+              />
+            ))}
+          </div>
         </div>
       </section>
 
-      {/* Daily Check-in + Priority Tasks */}
+      {/* Primary Action Workspace: Tasks (left, wider) + Today's Habits (right) */}
       <section className="dashboard-split">
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">Today&apos;s Habits</h2>
-              <p className="card-subtitle">Click to check in for today</p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => onNavigate('habits')}
-            >
-              All habits
-              <ArrowRight size={14} />
-            </button>
-          </div>
-
-          {habits.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state-title">No habits tracked yet</div>
-              <p className="empty-state-desc">Start with one small daily habit to build a streak.</p>
-              <button type="button" className="btn btn-primary btn-sm" onClick={onOpenNewHabit}>
-                <Plus size={14} />
-                Create Habit
+        {/* Tasks Panel */}
+        <div className="card card-flush">
+          <div className="panel-header">
+            <div className="panel-header-top">
+              <div>
+                <h2 className="card-title">Tasks</h2>
+                <p className="card-subtitle">
+                  {overdueTasks.length > 0
+                    ? `${overdueTasks.length} overdue · ${todayOpenTasks.length} due today`
+                    : `${todayOpenTasks.length} due today · ${upcomingTasks.length} upcoming`}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onNavigate('tasks')}
+              >
+                All tasks
+                <ArrowRight size={14} />
               </button>
             </div>
-          ) : (
-            <div className="check-list">
-              {habits.map((habit) => {
-                const isDone = habit.completedDates.includes(todayKey);
-                const streak = calculateCurrentStreak(habit.completedDates, todayKey);
-                const colorMeta = getHabitColorMeta(habit.color);
-                const activeBg = theme === 'dark' ? colorMeta.darkHex : colorMeta.hex;
 
-                return (
-                  <div key={habit.id} className={`habit-quick-row${isDone ? ' done' : ''}`}>
-                    <button
-                      type="button"
-                      className={`habit-check-btn${isDone ? ' checked' : ''}`}
-                      style={isDone ? { backgroundColor: activeBg } : undefined}
-                      onClick={() => onToggleHabitDate(habit.id, todayKey)}
-                      aria-label={`Mark "${habit.name}" as ${isDone ? 'incomplete' : 'complete'} today`}
-                      aria-pressed={isDone}
-                    >
-                      <Check size={14} strokeWidth={3} />
-                    </button>
+            <div className="panel-tabs-row">
+              <div className="segmented" role="tablist" aria-label="Dashboard task views">
+                {(
+                  [
+                    { id: 'focus', label: 'Focus', count: activeTasks.length },
+                    {
+                      id: 'today',
+                      label: 'Today',
+                      count: overdueTasks.length + todayOpenTasks.length,
+                    },
+                    { id: 'upcoming', label: 'Upcoming', count: upcomingTasks.length },
+                    { id: 'done', label: 'Done', count: completedTasks.length },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    id={`dash-task-tab-${tab.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={taskTab === tab.id}
+                    className={`segmented-btn${taskTab === tab.id ? ' active' : ''}`}
+                    onClick={() => setTaskTab(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.count > 0 && <span className="tab-count">{tab.count}</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-                    <button
-                      type="button"
-                      className="habit-quick-info"
-                      onClick={() => onToggleHabitDate(habit.id, todayKey)}
-                    >
-                      <span
-                        className="habit-dot"
-                        style={{ backgroundColor: activeBg }}
-                        aria-hidden="true"
-                      />
-                      <span className="habit-name-text">{habit.name}</span>
-                    </button>
+            {/* Inline Quick Add */}
+            <form className="dash-quick-add" onSubmit={handleQuickSubmit}>
+              <Plus size={15} className="dash-quick-add-icon" aria-hidden="true" />
+              <input
+                id="dash-quick-task-input"
+                type="text"
+                className="dash-quick-add-input"
+                placeholder={
+                  taskTab === 'upcoming'
+                    ? 'Add an upcoming task and press Enter...'
+                    : 'Add a task for today and press Enter...'
+                }
+                value={quickTitle}
+                onChange={(e) => setQuickTitle(e.target.value)}
+                aria-label="Quick add task on dashboard"
+              />
+              <button
+                type="button"
+                className={`priority-cycle-btn priority-${quickPriority}`}
+                onClick={cycleQuickPriority}
+                title={`Priority: ${quickPriority} (click to cycle)`}
+                aria-label={`Cycle task priority, currently ${quickPriority}`}
+              >
+                <Flag size={12} />
+                <span>{quickPriority.charAt(0).toUpperCase() + quickPriority.slice(1)}</span>
+              </button>
+              <select
+                className="dash-quick-select"
+                value={quickCategory}
+                onChange={(e) => setQuickCategory(e.target.value)}
+                aria-label="Quick add category"
+              >
+                {categories.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+              <button
+                id="dash-quick-task-submit"
+                type="submit"
+                className="btn btn-primary btn-xs"
+                disabled={!quickTitle.trim()}
+              >
+                Add
+              </button>
+            </form>
+          </div>
 
-                    <span
-                      className={`streak-pill${streak === 0 ? ' zero' : ''}`}
-                      title={`Current streak: ${streak} days`}
-                    >
-                      <Flame size={12} />
-                      {streak}d
-                    </span>
+          {/* Task List Content */}
+          <div className="panel-list-body">
+            {taskTab === 'focus' && (
+              <>
+                {!hasAnyFocusTask ? (
+                  <div className="empty-state">
+                    <div className="empty-state-title">All clear</div>
+                    <p className="empty-state-desc">
+                      Every open task is checked off. Type above to capture your next priority.
+                    </p>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                ) : (
+                  <>
+                    {overdueTasks.length > 0 && (
+                      <div className="task-group">
+                        <div className="task-group-header is-overdue">
+                          <span>Overdue</span>
+                          <span className="task-group-count">{overdueTasks.length}</span>
+                        </div>
+                        <div className="hairline-list">{overdueTasks.map(renderTaskRow)}</div>
+                      </div>
+                    )}
 
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">Focus Tasks</h2>
-              <p className="card-subtitle">Up next by urgency &amp; priority</p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => onNavigate('tasks')}
-            >
-              Manage all
-              <ArrowRight size={14} />
-            </button>
-          </div>
+                    {todayOpenTasks.length > 0 && (
+                      <div className="task-group">
+                        <div className="task-group-header is-today">
+                          <span>Today</span>
+                          <span className="task-group-count">{todayOpenTasks.length}</span>
+                        </div>
+                        <div className="hairline-list">{todayOpenTasks.map(renderTaskRow)}</div>
+                      </div>
+                    )}
 
-          {focusTasks.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state-title">You&apos;re all caught up</div>
-              <p className="empty-state-desc">No open tasks remaining. Add a new one whenever ready.</p>
-              <button type="button" className="btn btn-primary btn-sm" onClick={onOpenNewTask}>
-                <Plus size={14} />
-                Add Task
-              </button>
-            </div>
-          ) : (
-            <div className="check-list">
-              {focusTasks.map((task) => {
-                const overdue = isOverdue(task.dueDate, task.completed, todayKey);
-                const today = isDueToday(task.dueDate, todayKey);
-                const doneSubs = task.subtasks.filter((s) => s.completed).length;
-
-                return (
-                  <div key={task.id} className="task-row" style={{ padding: '10px 12px' }}>
-                    <button
-                      type="button"
-                      className="task-checkbox"
-                      onClick={() => onToggleTask(task.id)}
-                      aria-label={`Complete "${task.title}"`}
-                    >
-                      <Check size={13} strokeWidth={3} />
-                    </button>
-                    <div className="task-body">
-                      <div className="task-title">{task.title}</div>
-                      <div className="task-meta">
-                        <span className={`tag priority-${task.priority}`}>
-                          {task.priority.charAt(0).toUpperCase() + task.priority.slice(1)}
-                        </span>
-                        <span className="tag">{task.category}</span>
-                        {task.dueDate && (
-                          <span
-                            className={`tag tag-mono${
-                              overdue ? ' due-overdue' : today ? ' due-today' : ''
-                            }`}
+                    {upcomingTasks.length > 0 && (
+                      <div className="task-group">
+                        <div className="task-group-header">
+                          <span>Up Next</span>
+                          <span className="task-group-count">{upcomingTasks.length}</span>
+                        </div>
+                        <div className="hairline-list">{visibleUpcoming.map(renderTaskRow)}</div>
+                        {upcomingTasks.length > 4 && (
+                          <button
+                            type="button"
+                            className="show-more-row"
+                            onClick={() => setShowAllUpcoming((v) => !v)}
                           >
-                            {formatRelativeDue(task.dueDate, todayKey)}
-                          </span>
-                        )}
-                        {task.subtasks.length > 0 && (
-                          <span className="tag tag-mono">
-                            {doneSubs}/{task.subtasks.length} steps
-                          </span>
+                            {showAllUpcoming
+                              ? 'Show fewer upcoming tasks'
+                              : `Show ${upcomingTasks.length - 4} more upcoming tasks`}
+                          </button>
                         )}
                       </div>
-                    </div>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {taskTab === 'today' && (
+              <>
+                {overdueTasks.length === 0 &&
+                todayOpenTasks.length === 0 &&
+                todayDoneTasks.length === 0 ? (
+                  <div className="empty-state">
+                    <div className="empty-state-title">Nothing scheduled for today</div>
+                    <p className="empty-state-desc">
+                      Add a task above or pull something from Upcoming to plan your day.
+                    </p>
                   </div>
-                );
-              })}
+                ) : (
+                  <>
+                    {overdueTasks.length > 0 && (
+                      <div className="task-group">
+                        <div className="task-group-header is-overdue">
+                          <span>Overdue</span>
+                          <span className="task-group-count">{overdueTasks.length}</span>
+                        </div>
+                        <div className="hairline-list">{overdueTasks.map(renderTaskRow)}</div>
+                      </div>
+                    )}
+
+                    {todayOpenTasks.length > 0 && (
+                      <div className="task-group">
+                        <div className="task-group-header is-today">
+                          <span>Due Today</span>
+                          <span className="task-group-count">{todayOpenTasks.length}</span>
+                        </div>
+                        <div className="hairline-list">{todayOpenTasks.map(renderTaskRow)}</div>
+                      </div>
+                    )}
+
+                    {todayDoneTasks.length > 0 && (
+                      <div className="task-group">
+                        <div className="task-group-header">
+                          <span>Completed Today</span>
+                          <span className="task-group-count">{todayDoneTasks.length}</span>
+                        </div>
+                        <div className="hairline-list">{todayDoneTasks.map(renderTaskRow)}</div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {taskTab === 'upcoming' && (
+              <>
+                {upcomingTasks.length === 0 ? (
+                  <div className="empty-state">
+                    <div className="empty-state-title">No upcoming tasks</div>
+                    <p className="empty-state-desc">
+                      Future-dated and undated open tasks will appear here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="hairline-list">{upcomingTasks.map(renderTaskRow)}</div>
+                )}
+              </>
+            )}
+
+            {taskTab === 'done' && (
+              <>
+                {completedTasks.length === 0 ? (
+                  <div className="empty-state">
+                    <div className="empty-state-title">No completed tasks yet</div>
+                    <p className="empty-state-desc">
+                      Check off a task to track your completed wins here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="hairline-list">
+                    {completedTasks.slice(0, 8).map(renderTaskRow)}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Today's Habits Companion Panel */}
+        <div className="card card-flush">
+          <div className="panel-header">
+            <div className="panel-header-top">
+              <div>
+                <h2 className="card-title">Today&apos;s Habits</h2>
+                <p className="card-subtitle">
+                  {habitsDoneToday} of {totalHabits} completed today
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onNavigate('habits')}
+              >
+                All habits
+                <ArrowRight size={14} />
+              </button>
             </div>
-          )}
+            {totalHabits > 0 && (
+              <div className="panel-progress-track" aria-hidden="true">
+                <div
+                  className="panel-progress-fill"
+                  style={{ width: `${todayHabitPct}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="panel-list-body">
+            {habits.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-state-title">No habits tracked yet</div>
+                <p className="empty-state-desc">
+                  Start with one small daily habit to build a streak.
+                </p>
+                <button type="button" className="btn btn-primary btn-sm" onClick={onOpenNewHabit}>
+                  <Plus size={14} />
+                  Create Habit
+                </button>
+              </div>
+            ) : (
+              <div className="hairline-list">
+                {habits.map((habit) => {
+                  const isDone = habit.completedDates.includes(todayKey);
+                  const streak = calculateCurrentStreak(habit.completedDates, todayKey);
+                  const colorMeta = getHabitColorMeta(habit.color);
+                  const activeBg = theme === 'dark' ? colorMeta.darkHex : colorMeta.hex;
+
+                  return (
+                    <div
+                      key={habit.id}
+                      className={`dash-habit-row${isDone ? ' is-done' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className={`habit-check-btn${isDone ? ' checked' : ''}`}
+                        style={
+                          isDone
+                            ? { backgroundColor: activeBg }
+                            : { borderColor: activeBg }
+                        }
+                        onClick={() => onToggleHabitDate(habit.id, todayKey)}
+                        aria-label={`Mark "${habit.name}" as ${isDone ? 'incomplete' : 'complete'} today`}
+                        aria-pressed={isDone}
+                      >
+                        <Check size={14} strokeWidth={3} />
+                      </button>
+
+                      <button
+                        type="button"
+                        className="dash-habit-info"
+                        onClick={() => onToggleHabitDate(habit.id, todayKey)}
+                      >
+                        <span className="dash-habit-name">{habit.name}</span>
+                        {habit.description && (
+                          <span className="dash-habit-cue">{habit.description}</span>
+                        )}
+                      </button>
+
+                      <span
+                        className={`streak-pill${streak === 0 ? ' zero' : ''}`}
+                        title={`Current streak: ${streak} days`}
+                      >
+                        <Flame size={12} />
+                        {streak}d
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
-      {/* Analytics Charts */}
+      {/* Insights & Consistency */}
+      <div className="section-divider-label">Progress &amp; Consistency</div>
+
       <section className="analytics-grid">
         <div className="card">
           <div className="card-header">

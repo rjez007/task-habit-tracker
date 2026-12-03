@@ -236,6 +236,17 @@ export default function App() {
     }));
   };
 
+  const handleRescheduleTask = (taskId: string, nextDueDate: string) => {
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.map((t) =>
+        t.id === taskId ? { ...t, dueDate: nextDueDate } : t,
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+    pushToast('Rescheduled task to today');
+  };
+
   const handleDeleteTask = (taskId: string) => {
     const removed = data.tasks.find((t) => t.id === taskId);
     if (!removed) return;
@@ -433,8 +444,14 @@ export default function App() {
             <DashboardView
               tasks={data.tasks}
               habits={data.habits}
+              categories={data.categories}
               theme={theme}
+              onQuickAddTask={handleQuickAddTask}
               onToggleTask={handleToggleTask}
+              onToggleSubtask={handleToggleSubtask}
+              onEditTask={(task) => setTaskModalState({ open: true, editing: task })}
+              onDeleteTask={handleDeleteTask}
+              onRescheduleTask={handleRescheduleTask}
               onToggleHabitDate={handleToggleHabitDate}
               onNavigate={setActiveTab}
               onOpenNewTask={() => setTaskModalState({ open: true, editing: null })}
